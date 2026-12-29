@@ -58,7 +58,7 @@ from weewx.engine import StdService
 # get a logger object
 log = logging.getLogger(__name__)
 
-LOOP_DATA_VERSION = '8.0.7'
+LOOP_DATA_VERSION = '8.0.8'
 
 # WeeWX's own [[RSYNC]] report names these options differently, so a
 # station that copies one into [LoopData] [[RsyncSpec]] gets nothing:
@@ -116,6 +116,13 @@ def reraise_if_terminate(e: BaseException) -> None:
         cls = getattr(sys.modules.get(name), 'Terminate', None)
         if isinstance(cls, type) and issubclass(cls, BaseException) and isinstance(e, cls):
             raise e
+
+def record_outlasts_window(record: Dict[str, Any], timelength: int) -> bool:
+    """Whether an archive record covers more time than a rolling window does.
+    Such a record is never put in the window: it enters whole, at its end
+    time, so 1m would hold five minutes of rain, and a gust that may have
+    blown before the window began."""
+    return to_float(record['interval']) * 60.0 > timelength
 
 @dataclass
 class CheetahName:
@@ -1665,10 +1672,14 @@ class ContinuousScalarStats(object):
     values when getStatsTuple is called.  For max, maxtime is the first entry in the
     timestamp_list for that value.  As expected, for min, mintime is the first entry in the
     timestamp_list for that value.
+
+    After a restart, sum may also hold amounts no entry brought: see
+    add_missed.
     """
 
     def __init__(self, timelength: int):
         self.timelength: int = timelength
+        self.missed: Deque[Tuple[float, float]] = deque()  # (expiration, amount), oldest first
         self.future_debits: Deque[ScalarDebit] = deque()
         self.values_dict: MinMaxDict[Deque[int]] = MinMaxDict()
         self.sum = 0.0
@@ -1688,11 +1699,18 @@ class ContinuousScalarStats(object):
             maxtime: int = timelist[0]
         else:
             min, mintime, max, maxtime = None, None, None, None
-        sum = LoopData.massage_near_zero(self.sum)
+        sum = LoopData.massage_near_zero(self.sum + math.fsum(amount for _, amount in self.missed))
         wsum = LoopData.massage_near_zero(self.wsum)
         return (min, mintime, max, maxtime,
                 sum, self.count, wsum, self.sumtime)
 
+
+    def add_missed(self, ts: float, amount: float) -> None:
+        """An amount that fell around ts and that no packet brought (see
+        LoopProcessor.missed_totals).  It counts in the sum until ts is
+        older than the window, and in nothing else: it is not a reading.
+        Calls are in order of ts."""
+        self.missed.append((ts + self.timelength, amount))
 
     def addSum(self, ts, val, weight=1):
         """Add a scalar value to my running sum and count.
@@ -1725,6 +1743,8 @@ class ContinuousScalarStats(object):
             self.future_debits.append(debit)
 
     def trimExpiredEntries(self, ts):
+        while self.missed and self.missed[0][0] <= ts:
+            self.missed.popleft()
         # Remove any debits that may have matured.
         while len(self.future_debits) > 0 and self.future_debits[0].expiration <= ts:
             # Apply this debit.
@@ -2379,6 +2399,7 @@ class Accumulators:
     windrose_span        : Dict[Tuple[str, str], WindRoseSpanAccum] = dataclass_field(default_factory=dict) # (windrose_key, period)
     windrose_continuous  : Dict[Tuple[str, str], WindRoseContinuousAccum] = dataclass_field(default_factory=dict) # (windrose_key, period)
     first_good_stamp     : Optional[int] = None # the archive's earliest record -- the start of the alltime span (LoopData.period_span).  Read from the database when these accumulators are built and thereafter lowered by ArchiveStamp payloads, so a station whose archive was empty at that read picks it up at its first archive record rather than at the next restart.  Like everything else here it belongs to the LoopProcessor thread; the engine thread never touches it.  None until some record has been seen.
+    last_record          : int = 0 # the time of the archive's latest record when these accumulators were built, 0 if it had none (see RestartGap)
 
 @dataclass
 class ArchiveStamp:
@@ -2391,8 +2412,96 @@ class ArchiveStamp:
     That is what makes it safe: the processor applies it in process_queue,
     BETWEEN packets, so a render can never see the span's start change
     underneath it and emit an alltime.start that disagrees with the
-    alltime.length rendered beside it."""
+    alltime.length rendered beside it.
+
+    The queue also puts it in order among the packets, which is what lets the
+    processor rebuild at a record and know which packets are newer (see
+    RestartGap)."""
     timestamp: int
+    origin   : Optional[str] = None # 'hardware', 'software', or None where the event did not say
+
+class RecordsSaved:
+    """Queued at the PRE_LOOP that follows an ArchiveStamp: WeeWX has saved
+    all the records it had to save, and has not yet asked for another packet.
+    WeeWX runs a whole catchup inside POST_LOOP, sending a stamp per record,
+    so a stamp alone may be the middle of a batch."""
+
+# How many packets RestartGap holds.  At one every 2 seconds, almost three
+# hours, where a record is normally minutes away; the limit is for a console
+# whose records never come.
+RESTART_GAP_PACKETS: int = 5000
+
+class RestartGap:
+    """What the LoopProcessor keeps from the first packet until the live
+    totals are whole.
+
+    The first-packet build reads the database, and the archive interval that
+    a restart interrupts is not in it yet.  A console with archive memory
+    supplies that interval's record later, covering the time weewxd was down;
+    no packet ever will.  So after that record, once
+    (LoopProcessor.fill_restart_gap):
+
+    - hour through alltime are built again from the database, and the packets
+      newer than the record are added;
+    - the totals in the rolling windows (rain and the like) are given what the
+      records hold and the packets do not.  Nothing else in a rolling window
+      changes: its packets are exact, and a record is one lump.
+
+        waiting   from the first packet: LoopProcessor.restart_gap is one of
+                  these
+        whole     LoopProcessor.restart_gap is None, for good: after a
+                  rebuild, or at a software record, which WeeWX makes from
+                  the packets it saw and so has the same hole
+
+    While waiting:
+
+        a record from before first_ts   nothing: it cannot cover all of the
+                                        time missed
+        a record when due is set        due is the later of the two
+        a software record               whole
+        any other record                due is its time
+        RecordsSaved when due is set    rebuild as of due.  Done: whole.  Not:
+                                        due is None, and the next record sets
+                                        it again
+
+    The rebuild waits for RecordsSaved because at the record itself WeeWX may
+    be about to save more: the rebuild would miss those, and SQLite would hold
+    WeeWX's write off while the rebuild reads.
+
+    last_record   the time of the last archive record the first build read
+    first_ts      the first packet's time; None until it arrives.  Should the
+                  clock turn out to have been ahead, the earliest since
+    held          the packets since, the newest limit of them, in order of
+                  time: one dated later than a packet that came after it is
+                  held under that packet's time
+    held_after    every packet later than this is in held
+    let_go        whether any packet has been dropped
+    due           the time of the newest record that calls for a rebuild"""
+    def __init__(self, limit: int, last_record: int) -> None:
+        self.limit = limit
+        self.last_record = last_record
+        self.first_ts: Optional[int] = None
+        self.held: Deque[Dict[str, Any]] = deque()
+        self.held_after: int = 0
+        self.let_go: bool = False
+        self.due: Optional[int] = None
+
+    def hold(self, pkt: Dict[str, Any]) -> None:
+        pkt_time = to_int(pkt['dateTime'])
+        if self.first_ts is None or pkt_time < self.first_ts:
+            self.first_ts = pkt_time
+        # Packets dated later than this one came from a clock that was ahead,
+        # and are no newer than this one.  As they are, the rebuild would take
+        # them for newer than a record that covers them.
+        i = len(self.held) - 1
+        while i >= 0 and to_int(self.held[i]['dateTime']) > pkt_time:
+            self.held[i] = dict(self.held[i], dateTime=pkt_time)
+            i -= 1
+        self.held.append(pkt)
+        if len(self.held) > self.limit:
+            self.held_after = max(self.held_after,
+                to_int(self.held.popleft()['dateTime']))
+            self.let_go = True
 
 class BarometerTrend(Enum):
     RISING_VERY_RAPIDLY  =  4
@@ -2447,6 +2556,9 @@ class LoopData(StdService):
         # Set again in pre_loop; initialized here because StdArchive catches
         # up at STARTUP, so new_archive_record can run before PRE_LOOP does.
         self.accumulator_payload_sent = False
+        # A stamp has gone on the queue with no RecordsSaved after it yet.
+        # Only the engine thread touches it.
+        self.stamp_queued = False
 
         station_dict             = config_dict.get('Station', {})
         std_archive_dict         = config_dict.get('StdArchive', {})
@@ -2481,8 +2593,11 @@ class LoopData(StdService):
             log.info('StdArchive writes binding %s but reports read %s; '
                      'the alltime span start is read from %s at startup only.'
                      % (archive_binding, default_binding, default_binding))
+        # Created if it is missing, as StdWXCalculate does: StdArchive creates
+        # it at STARTUP, after every service has loaded, and an exception here
+        # would mean weewxd never gets that far.
         with weewx.manager.DBBinder(config_dict) as db_binder:
-            unit_system = db_binder.get_manager(default_binding).std_unit_system
+            unit_system = db_binder.get_manager(default_binding, initialize=True).std_unit_system
         if unit_system is None:
             unit_system = weewx.units.unit_constants[self.config_dict['StdConvert'].get('target_unit', 'US').upper()]
 
@@ -3261,6 +3376,10 @@ class LoopData(StdService):
 
     def pre_loop(self, event):
         if self.loop_processor_started:
+            # PRE_LOOP comes around again after each POST_LOOP.
+            if self.stamp_queued:
+                self.stamp_queued = False
+                self.cfg.queue.put(RecordsSaved())
             return
         # Start the loop processor thread.
         self.loop_processor_started = True
@@ -3268,7 +3387,10 @@ class LoopData(StdService):
         try:
             # accumulator_payload_sent is used to only create accumulators on first new_loop packet
             self.accumulator_payload_sent = False
-            lp: LoopProcessor = LoopProcessor(self.cfg)
+            # Another binding's records say nothing about when this archive
+            # can be read again, so without ours there is no rebuild.
+            lp: LoopProcessor = LoopProcessor(self.cfg,
+                self.rebuild_accumulators if self.archive_records_are_ours else None)
             self.loop_thread = threading.Thread(target=lp.process_queue, name='LoopData', daemon=True)
             self.loop_thread.start()
         except Exception as e:
@@ -3393,7 +3515,9 @@ class LoopData(StdService):
         record_ts = event.record.get('dateTime')
         if record_ts is None:
             return
-        self.cfg.queue.put(ArchiveStamp(to_int(record_ts)))
+        # getattr: another extension may dispatch a record with no origin.
+        self.cfg.queue.put(ArchiveStamp(to_int(record_ts), getattr(event, 'origin', None)))
+        self.stamp_queued = True
 
     def new_loop(self, event):
         log.debug('new_loop: event: %s' % event)
@@ -3415,112 +3539,154 @@ class LoopData(StdService):
                 dbm = binder.get_manager(binding)
                 pkt_time = to_int(event.packet['dateTime'])
 
-                # Init day accumulator from the summary of the packet's day,
-                # the day its timespan covers (the wall clock sits in the next
-                # day when a start straddles midnight).  Looked up by the
-                # span's start, as weewx's own callers do: exactly midnight is
-                # the old day to archiveDaySpan and the new day to
-                # _get_day_summary's own normalization.
-                timespan = weeutil.weeutil.archiveDaySpan(pkt_time)
-                day_summary = dbm._get_day_summary(timespan.start)
-                unit_system = day_summary.unit_system
-                if unit_system is not None:
-                    # Database has a unit_system already (true unless the db just got intialized.)
-                    self.cfg.unit_system = unit_system
-                day_accum = weewx.accum.Accum(timespan, unit_system=self.cfg.unit_system)
-                for k in day_summary:
-                    day_accum.set_stats(k, day_summary[k].getStatsTuple())
-
-                # Day aggregates of an observation with no daily summary --
-                # an xtype such as weewx-purple's pm2_5_aqi -- are refused
-                # here as every other period's are below.  The summary seeds
-                # nothing for it, and weewx's Accum would create its stats
-                # from the first packet that carried it, so day.<obs>.min
-                # would be the low since the restart, with a time to match,
-                # and nothing in the file would say so.  _get_day_summary
-                # initializes every summary table's key even on a day with
-                # no rows, so membership here means "archived", not "has
-                # data today".  Once, at the build, like the other periods.
-                for obstype in sorted(self.cfg.obstypes.day):
-                    if obstype not in day_accum:
-                        log.info('Ignoring %s for day time period as this observation has no day accumulator.'
-                            % obstype)
-                self.cfg.obstypes.day = {o for o in self.cfg.obstypes.day if o in day_accum}
-
-                # Create fixed accums
-                alltime_accum, self.cfg.obstypes.alltime = LoopData.create_alltime_accum(
-                    self.cfg.unit_system, self.cfg.obstypes.alltime, day_accum, dbm)
-                rainyear_accum, self.cfg.obstypes.rainyear = LoopData.create_rainyear_accum(
-                    self.cfg.unit_system, self.cfg.obstypes.rainyear, pkt_time, self.cfg.rainyear_start, day_accum, dbm)
-                year_accum, self.cfg.obstypes.year = LoopData.create_year_accum(
-                    self.cfg.unit_system, self.cfg.obstypes.year, pkt_time, day_accum, dbm)
-                month_accum, self.cfg.obstypes.month = LoopData.create_month_accum(
-                    self.cfg.unit_system, self.cfg.obstypes.month, pkt_time, day_accum, dbm)
-                week_accum, self.cfg.obstypes.week = LoopData.create_week_accum(
-                    self.cfg.unit_system, self.cfg.obstypes.week, pkt_time, self.cfg.week_start, day_accum, dbm)
-                hour_accum, self.cfg.obstypes.hour = LoopData.create_hour_accum(
-                    self.cfg.unit_system, self.cfg.obstypes.hour, pkt_time, day_accum, dbm,
-                    archive_delay=self.cfg.archive_delay)
-
-                # Create continuous accums
-                continuous_accums: Dict[str, ContinuousAccum] = {}
-                for per, obstypes in self.cfg.obstypes.continuous.items():
-                    if LoopData.is_trend_key(per):
-                        timelength = LoopData.trend_key_seconds(per)
-                    elif LoopData.is_hour_period(per):
-                        timelength = int(per[:-1])*3600
-                    elif LoopData.is_minute_period(per):
-                        timelength = int(per[:-1])*60
-                    else:
-                        # Unreachable: is_continuous_period admits only the three
-                        # forms above, and union_obstypes re-keys 'trend'.  Skip
-                        # rather than carry the previous iteration's window.
-                        log.debug('No window for continuous period %s, skipping it.' % per)
-                        continue
-
-                    cont_accum, obstypes = LoopData.create_continuous_accum(
-                        per, self.cfg.unit_system, obstypes, timelength, day_accum, dbm,
-                        archive_delay=self.cfg.archive_delay)
-                    if cont_accum:
-                        continuous_accums[per], self.cfg.obstypes.continuous[per]  = cont_accum, obstypes
-
-                # Create windrose accums (span periods seeded by one SQL GROUP BY
-                # each, continuous periods by archive replay).
-                windrose_span_accums, windrose_continuous_accums = \
-                    LoopData.create_windrose_accums(self.cfg, dbm, pkt_time)
-
-                # The archive's earliest record: the start of the alltime
-                # span, for alltime.start and friends.  Read here, with the
-                # binder already open, because the LoopProcessor thread has
-                # no database of its own (7.1 closed the connections loopdata
-                # used to hold for the life of weewxd).  None on an archive
-                # with no records -- weewx and loopdata installed together --
-                # in which case new_archive_record supplies it from the first
-                # record written, without a second database read.
-                #
-                # This read is the only writer of the stamp until the
-                # accumulators exist: new_archive_record queues nothing
-                # before the payload below is sent, so a record archived
-                # during startup is picked up here rather than racing it.
-                first_good_stamp = dbm.firstGoodStamp()
-
                 # Inside the with: the payload goes on the queue before the
                 # binder closes, since a close that raised would otherwise
                 # leave it unsent with accumulator_payload_sent already set,
                 # and no later packet rebuilds the accumulators.
-                self.cfg.queue.put(Accumulators(
-                    alltime_accum       = alltime_accum,
-                    rainyear_accum      = rainyear_accum,
-                    year_accum          = year_accum,
-                    month_accum         = month_accum,
-                    week_accum          = week_accum,
-                    day_accum           = day_accum,
-                    hour_accum          = hour_accum,
-                    continuous          = continuous_accums,
-                    windrose_span       = windrose_span_accums,
-                    windrose_continuous = windrose_continuous_accums,
-                    first_good_stamp    = first_good_stamp))
+                self.cfg.queue.put(self.build_accumulators(dbm, pkt_time))
         self.cfg.queue.put(event)
+
+    def build_accumulators(self, dbm, as_of: int, rolling: bool = True) -> Accumulators:
+        """Every accumulator the declared fields need, seeded from the
+        database, with the fixed periods' spans those of as_of: the first
+        packet's time at startup, an archive record's in
+        rebuild_accumulators, which leaves out the rolling windows.
+
+        Runs on the engine thread at the first packet and on the
+        LoopProcessor thread in a rebuild, so like new_loop it holds no
+        broad exception handler.  It trims self.cfg.obstypes to the
+        observations the database can seed; a second run finds nothing more
+        to trim, since the summary tables are the same."""
+        # Init day accumulator from the summary of the packet's day,
+        # the day its timespan covers (the wall clock sits in the next
+        # day when a start straddles midnight).  Looked up by the
+        # span's start, as weewx's own callers do: exactly midnight is
+        # the old day to archiveDaySpan and the new day to
+        # _get_day_summary's own normalization.
+        timespan = weeutil.weeutil.archiveDaySpan(as_of)
+        day_summary = dbm._get_day_summary(timespan.start)
+        unit_system = day_summary.unit_system
+        if unit_system is not None:
+            # Database has a unit_system already (true unless the db just got intialized.)
+            self.cfg.unit_system = unit_system
+        day_accum = weewx.accum.Accum(timespan, unit_system=self.cfg.unit_system)
+        for k in day_summary:
+            day_accum.set_stats(k, day_summary[k].getStatsTuple())
+
+        # Day aggregates of an observation with no daily summary --
+        # an xtype such as weewx-purple's pm2_5_aqi -- are refused
+        # here as every other period's are below.  The summary seeds
+        # nothing for it, and weewx's Accum would create its stats
+        # from the first packet that carried it, so day.<obs>.min
+        # would be the low since the restart, with a time to match,
+        # and nothing in the file would say so.  _get_day_summary
+        # initializes every summary table's key even on a day with
+        # no rows, so membership here means "archived", not "has
+        # data today".  Once, at the build, like the other periods.
+        for obstype in sorted(self.cfg.obstypes.day):
+            if obstype not in day_accum:
+                log.info('Ignoring %s for day time period as this observation has no day accumulator.'
+                    % obstype)
+        self.cfg.obstypes.day = {o for o in self.cfg.obstypes.day if o in day_accum}
+
+        # Create fixed accums
+        alltime_accum, self.cfg.obstypes.alltime = LoopData.create_alltime_accum(
+            self.cfg.unit_system, self.cfg.obstypes.alltime, day_accum, dbm)
+        rainyear_accum, self.cfg.obstypes.rainyear = LoopData.create_rainyear_accum(
+            self.cfg.unit_system, self.cfg.obstypes.rainyear, as_of, self.cfg.rainyear_start, day_accum, dbm)
+        year_accum, self.cfg.obstypes.year = LoopData.create_year_accum(
+            self.cfg.unit_system, self.cfg.obstypes.year, as_of, day_accum, dbm)
+        month_accum, self.cfg.obstypes.month = LoopData.create_month_accum(
+            self.cfg.unit_system, self.cfg.obstypes.month, as_of, day_accum, dbm)
+        week_accum, self.cfg.obstypes.week = LoopData.create_week_accum(
+            self.cfg.unit_system, self.cfg.obstypes.week, as_of, self.cfg.week_start, day_accum, dbm)
+        hour_accum, self.cfg.obstypes.hour = LoopData.create_hour_accum(
+            self.cfg.unit_system, self.cfg.obstypes.hour, as_of, day_accum, dbm,
+            archive_delay=self.cfg.archive_delay)
+
+        # Create continuous accums
+        continuous_accums: Dict[str, ContinuousAccum] = {}
+        for per, obstypes in self.cfg.obstypes.continuous.items() if rolling else ():
+            if LoopData.is_trend_key(per):
+                timelength = LoopData.trend_key_seconds(per)
+            elif LoopData.is_hour_period(per):
+                timelength = int(per[:-1])*3600
+            elif LoopData.is_minute_period(per):
+                timelength = int(per[:-1])*60
+            else:
+                # Unreachable: is_continuous_period admits only the three
+                # forms above, and union_obstypes re-keys 'trend'.  Skip
+                # rather than carry the previous iteration's window.
+                log.debug('No window for continuous period %s, skipping it.' % per)
+                continue
+
+            cont_accum, obstypes = LoopData.create_continuous_accum(
+                per, self.cfg.unit_system, obstypes, timelength, day_accum, dbm,
+                archive_delay=self.cfg.archive_delay)
+            if cont_accum:
+                continuous_accums[per], self.cfg.obstypes.continuous[per]  = cont_accum, obstypes
+
+        # Create windrose accums (span periods seeded by one SQL GROUP BY
+        # each, continuous periods by archive replay).
+        windrose_span_accums, windrose_continuous_accums = \
+            LoopData.create_windrose_accums(self.cfg, dbm, as_of, rolling)
+
+        # The archive's earliest record: the start of the alltime span, for
+        # alltime.start and friends.  Read here, with the binder already
+        # open, because loopdata holds no connection between builds (7.1
+        # closed the ones it used to hold for the life of weewxd).  None on
+        # an archive with no records -- weewx and loopdata installed
+        # together -- in which case new_archive_record supplies it from the
+        # first record written, without a second database read.
+        #
+        # Until the first packet's accumulators exist this read is the only
+        # writer of the stamp: new_archive_record queues nothing before
+        # new_loop has sent them, so a record archived during startup is
+        # picked up here rather than racing it.
+        first_good_stamp = dbm.firstGoodStamp()
+
+        return Accumulators(
+            alltime_accum       = alltime_accum,
+            rainyear_accum      = rainyear_accum,
+            year_accum          = year_accum,
+            month_accum         = month_accum,
+            week_accum          = week_accum,
+            day_accum           = day_accum,
+            hour_accum          = hour_accum,
+            continuous          = continuous_accums,
+            windrose_span       = windrose_span_accums,
+            windrose_continuous = windrose_continuous_accums,
+            first_good_stamp    = first_good_stamp,
+            last_record         = dbm.lastGoodStamp() or 0)
+
+    def rebuild_accumulators(self, record_ts: int, after: int
+            ) -> Optional[Tuple[Accumulators, List[Dict[str, Any]]]]:
+        """The startup build again, as of the archive record at record_ts and
+        without the rolling windows, and the records later than after.
+        None when record_ts is not the last record the database holds, which
+        means the processor is running behind.  A later record's packets may
+        still be on the queue, where they would be counted a second time;
+        its own stamp is on the queue behind them, and rebuilds then.
+
+        Asked again after the build, because the engine thread can write a
+        record while it runs; one landing outside the hour being built
+        raises OutOfSpan there, which is the same case.
+
+        Runs on the LoopProcessor thread, with its own connection."""
+        binding = self.config_dict.get('StdReport')['data_binding']
+        with weewx.manager.DBBinder(self.config_dict) as binder:
+            dbm = binder.get_manager(binding)
+            if dbm.lastGoodStamp() != record_ts:
+                return None
+            try:
+                accums = self.build_accumulators(dbm, record_ts, rolling=False)
+                records = LoopData.get_archive_packets(
+                    dbm, dbm.connection.columnsOf('archive'), after)
+            except weewx.accum.OutOfSpan:
+                return None
+            if dbm.lastGoodStamp() != record_ts:
+                return None
+            return accums, records
 
     @staticmethod
     def create_alltime_accum(unit_system: int, obstypes: Set[str], 
@@ -3717,6 +3883,8 @@ class LoopData(StdService):
             if pkt['dateTime'] >= start + archive_delay:
                 log.warning('Ignoring future-dated archive record: %s'
                     % timestamp_to_string(pkt['dateTime']))
+                continue
+            if record_outlasts_window(pkt, timelength):
                 continue
             pkt['usUnits'] = unit_system
             pruned_pkt = LoopProcessor.prune_period_packet(pkt, obstypes)
@@ -4067,7 +4235,7 @@ class LoopData(StdService):
             seconds_per_distance = 1000.0 if unit_system == weewx.METRICWX else 3600.0)
 
     @staticmethod
-    def create_windrose_accums(cfg: 'Configuration', dbm, pkt_time: int
+    def create_windrose_accums(cfg: 'Configuration', dbm, pkt_time: int, rolling: bool = True
             ) -> Tuple[Dict[Tuple[str, str], WindRoseSpanAccum], Dict[Tuple[str, str], WindRoseContinuousAccum]]:
         """Create and seed the windrose accumulators for the configured
         periods, one set per distinct band edges (cfg.windrose_bandings).
@@ -4098,7 +4266,7 @@ class LoopData(StdService):
                 span_accums[(windrose_key, period)] = accum
 
             banded_continuous: Dict[str, WindRoseContinuousAccum] = {}
-            for key, period in sorted(cfg.windrose_continuous_periods):
+            for key, period in sorted(cfg.windrose_continuous_periods) if rolling else ():
                 if key != windrose_key:
                     continue
                 timelength = int(period[:-1]) * (3600 if period.endswith('h') else 60)
@@ -4179,7 +4347,8 @@ class LoopData(StdService):
                 continue
             weight = to_float(pkt['interval']) * 60.0
             for accum in accums.values():
-                if pkt['dateTime'] > now - accum.timelength:
+                if pkt['dateTime'] > now - accum.timelength \
+                        and not record_outlasts_window(pkt, accum.timelength):
                     accum.add(pkt['dateTime'], wind_speed,
                         cvt_pkt.get('windDir'), weight)
 
@@ -5109,8 +5278,14 @@ class ReportRenderer:
                            if len(ctx.station_fields) > 0 and ctx.station is not None else None)
 
 class LoopProcessor:
-    def __init__(self, cfg: Configuration):
+    def __init__(self, cfg: Configuration,
+            rebuild: Optional[Callable[[int, int],
+                Optional[Tuple[Accumulators, List[Dict[str, Any]]]]]] = None):
+        """rebuild is LoopData.rebuild_accumulators, or None when archive
+        records cannot fill the gap a restart leaves (see RestartGap)."""
         self.cfg = cfg
+        self.rebuild = rebuild
+        self.restart_gap: Optional[RestartGap] = None
         # Contexts whose rendering has failed, so the error is logged once
         # rather than on every packet.  Per instance: class state would
         # leak between services in one interpreter, silently swallowing
@@ -5136,6 +5311,8 @@ class LoopProcessor:
                 if type(event) == Accumulators:
                     LoopProcessor.log_configuration(self.cfg)
                     self.accumulators: Accumulators = event
+                    if self.rebuild is not None:
+                        self.restart_gap = RestartGap(RESTART_GAP_PACKETS, event.last_record)
                     continue
 
                 if type(event) == ArchiveStamp:
@@ -5156,6 +5333,11 @@ class LoopProcessor:
                     if accums.first_good_stamp is None \
                             or event.timestamp < accums.first_good_stamp:
                         accums.first_good_stamp = event.timestamp
+                    self.note_record(event)
+                    continue
+
+                if type(event) == RecordsSaved:
+                    self.fill_restart_gap()
                     continue
 
                 # This is a loop packet.
@@ -5189,6 +5371,153 @@ class LoopProcessor:
             except FileNotFoundError:
                 pass
 
+    def note_record(self, stamp: ArchiveStamp) -> None:
+        """An archive record, for the restart gap: see RestartGap's table."""
+        gap = self.restart_gap
+        if gap is None or gap.first_ts is None or stamp.timestamp < gap.first_ts:
+            return
+        if gap.due is not None:
+            gap.due = max(gap.due, stamp.timestamp)
+        elif stamp.origin == 'software':
+            self.restart_gap = None
+        else:
+            gap.due = stamp.timestamp
+
+    def fill_restart_gap(self) -> None:
+        """Once WeeWX has saved the first archive record that covers all of
+        the time weewxd was down, put what it holds into the totals.  See
+        RestartGap.
+
+        A failure is logged and leaves the accumulators as they were; the
+        next record tries again.  This runs outside process_queue's
+        per-packet handler, so an exception escaping it would end the
+        thread."""
+        gap = self.restart_gap
+        if gap is None or gap.due is None or gap.first_ts is None or self.rebuild is None:
+            return
+        record_ts = gap.due
+        gap.due = None
+        if record_ts < gap.held_after:
+            # Packets newer than this record have been let go.  A later
+            # record will be recent.
+            return
+        start = time.time()
+        try:
+            rebuilt = self.rebuild(record_ts, gap.last_record)
+            if rebuilt is None:
+                log.debug('Not rebuilding at %s: it is not the last archive record.'
+                    % timestamp_to_string(record_ts))
+                return
+            accums, records = rebuilt
+            # A record at R covers (start, R], so a packet stamped exactly R
+            # is already in it.
+            covered: List[Dict[str, Any]] = []
+            for pkt in gap.held:
+                if to_int(pkt['dateTime']) > record_ts:
+                    LoopProcessor.accumulate_packet(pkt, self.cfg, accums)
+                else:
+                    covered.append(pkt)
+            # With a packet let go there is no telling what the packets held.
+            missed = [] if gap.let_go else LoopProcessor.missed_totals(
+                records, covered, set().union(*self.cfg.obstypes.continuous.values()),
+                self.cfg.unit_system, gap.last_record, gap.first_ts)
+            LoopProcessor.carry_over(self.accumulators, accums)
+        except Exception as e:
+            log.error('Could not rebuild the live totals after the restart; '
+                      'the next archive record will try again.  Exception: %s' % e)
+            weeutil.logger.log_traceback(log.error, "    ****  ")
+            return
+        for continuous in accums.continuous.values():
+            for fell_at, obstype, amount in missed:
+                stats = continuous.get(obstype)
+                if isinstance(stats, ContinuousScalarStats):
+                    stats.add_missed(fell_at, amount)
+        self.accumulators = accums
+        self.restart_gap = None
+        log.info('Rebuilt the live totals at the %s archive record, which covers '
+                 'the time weewxd was down (%.2f seconds).'
+                 % (timestamp_to_string(record_ts), time.time() - start))
+
+    @staticmethod
+    def missed_totals(records: List[Dict[str, Any]], packets: List[Dict[str, Any]],
+            obstypes: Set[str], unit_system: int, last_record: int, first_ts: int
+            ) -> List[Tuple[float, str, float]]:
+        """What each archive record holds that the packets of the same time
+        do not, for each of obstypes that WeeWX totals (rain, ET, lightning
+        strikes), as (when it fell, obstype, amount), oldest first.  Records
+        every five minutes, two bucket tips in the four minutes weewxd was
+        up for, and a record of 0.03: 0.01 was missed.
+
+        When in a record's time it fell is not known: the middle.  Of the
+        record the first packet falls in, the middle of the part before that
+        packet.
+
+        Records and packets are both oldest first, and the records are those
+        after last_record.  There is one as a rule; there are more when WeeWX
+        did not catch up at startup (no_catchup), or when packets stopped
+        across a record.
+
+        Never negative.  A record that lacks the observation is passed over.
+        A value that is no number counts as none, as in the accumulators."""
+        def number(value: Any) -> Optional[float]:
+            try:
+                return to_float(value)
+            except ValueError:
+                return None
+        # Pruned first, as accumulate_packet does it: a value nobody declared
+        # may be one that cannot be converted.
+        convert = weewx.units.StdUnitConverters[unit_system].convertDict
+        records = [convert(LoopProcessor.prune_period_packet(record, obstypes)) for record in records]
+        packets = [convert(LoopProcessor.prune_period_packet(pkt, obstypes)) for pkt in packets]
+        missed: List[Tuple[float, str, float]] = []
+        for obstype in obstypes:
+            options = weewx.accum.accum_dict.get(obstype, weewx.accum.OBS_DEFAULTS)
+            if options.get('extractor', 'avg') != 'sum':
+                continue
+            # Newest first.  A driver reports rain in the packet after it
+            # fell, so what the packets of one record have too much of
+            # belongs to the record before.
+            surplus = 0.0
+            for i in range(len(records) - 1, -1, -1):
+                recorded = number(records[i].get(obstype))
+                if recorded is None:
+                    surplus = 0.0
+                    continue
+                stop = to_int(records[i]['dateTime'])
+                previous = to_int(records[i - 1]['dateTime']) if i > 0 else last_record
+                amount = recorded - surplus - sum(
+                    number(pkt.get(obstype)) or 0.0 for pkt in packets
+                    if previous < to_int(pkt['dateTime']) <= stop)
+                surplus = max(0.0, -amount)
+                if amount > 0.0:
+                    start = max(previous, stop - to_float(records[i]['interval']) * 60.0)
+                    end = min(stop, first_ts) if start < first_ts else stop
+                    missed.append(((start + end) / 2.0, obstype, amount))
+        return sorted(missed)
+
+    @staticmethod
+    def carry_over(old: Accumulators, new: Accumulators) -> None:
+        """What rebuilt accumulators take from the ones they replace.
+
+        The highs and lows of a fixed period: packets see peaks that an
+        archive record averages away, and observations it may not carry.
+        Never the sums, which the rebuild already has.  Only where the spans
+        are equal; otherwise one of the two has rolled over.
+
+        And the rolling windows, as they are."""
+        for period in ('alltime', 'rainyear', 'year', 'month', 'week', 'day', 'hour'):
+            old_accum = getattr(old, period + '_accum')
+            new_accum = getattr(new, period + '_accum')
+            if old_accum is None or new_accum is None \
+                    or old_accum.timespan != new_accum.timespan:
+                continue
+            for obstype, stats in old_accum.items():
+                if obstype in new_accum:
+                    new_accum[obstype].mergeHiLo(stats)
+        new.continuous = old.continuous
+        new.windrose_continuous = old.windrose_continuous
+        new.first_good_stamp = old.first_good_stamp
+
     def process_packet(self, pkt: Dict[str, Any]) -> None:
         """One loop packet: windrun and beaufort, accumulate and render,
         write the file, upload it.  An exception ends the packet, so a
@@ -5216,6 +5545,10 @@ class LoopProcessor:
         # Process new packet.
         loopdata_pkt = LoopProcessor.generate_output(
             pkt, self.cfg, self.accumulators, self.renderers, self.render_failures)
+        if self.restart_gap is not None:
+            # Only once accumulated: a packet that failed there would fail
+            # the rebuild as well.
+            self.restart_gap.hold(pkt)
         # Write the loop-data.txt file.
         LoopProcessor.write_packet_to_file(loopdata_pkt,
             self.cfg.tmpname, self.cfg.loop_data_dir, self.cfg.filename)

@@ -50,8 +50,10 @@ that differs gets a second.  On a station whose reports inherit their
 settings from `[StdReport] [[Defaults]]` — most stations — the accumulator
 set is exactly what it would be for one report.
 
-Once the thread starts and the accumulators are built, LoopData never
-touches the database and never consults WeeWX's accumulators.  Its
+Once the thread starts and the accumulators are built, LoopData reads the
+database only one more time, shortly
+[after a restart](#after-a-restart), and never consults WeeWX's
+accumulators.  Its
 connection to the WeeWX main thread is the queue: `NEW_LOOP_PACKET` is
 bound to queue each loop packet, and when weewxd stops — or rebuilds its
 engine after a driver error — the service queues a stop signal and waits
@@ -68,6 +70,48 @@ archive record carries its own timestamp, so this costs no database
 access, and because it rides the queue the processor applies it *between*
 packets: no file can carry an `alltime.start` that disagrees with the
 `alltime.length` written beside it.
+
+## After a restart
+
+When weewxd restarts, the archive interval it interrupts is not in the
+database yet, so the totals LoopData builds on the first loop packet lack
+whatever fell since the last archive record.  A console with archive memory
+measured it all the same, and hands over its record when the interval ends.
+
+LoopData waits for that record, the first one that is no older than its own
+first packet, and for WeeWX to finish saving any others that came with it.
+Then the processor thread builds `hour`, `day` and the longer periods from
+the database once more, adds the packets newer than the record, and carries
+on with the result.  Rain, gusts and highs from the time weewxd was down
+appear at that moment.  Until then, one archive interval plus
+`archive_delay` as a rule, the totals are short by what was missed.  The log
+says when it is done
+(`Rebuilt the live totals at the ... archive record`).
+
+A rolling window is not rebuilt.  Its totals — rain, ET, lightning strikes —
+are given what the record holds and the packets did not: if weewxd came back
+with four minutes of the interval left and saw two bucket tips, and the
+record says 0.03, then 0.01 was missed.  It is dated to the middle of the
+time missed, and leaves each window when that moment does.  If several
+records arrive at once, each is treated this way.  The averages,
+highs, lows and wind in a rolling window lack the time weewxd was down until
+it is older than the window.
+
+For the archive interval of the restart, `hour`, `day` and the longer periods
+have what the record has, as WeeWX's reports do; an observation the record
+lacks is without that interval.  Highs and lows the packets saw are kept.
+
+The join between the record and the packets after it is good to a few
+seconds.  Most drivers report rain as the change since the packet before, so
+a bucket tip between the last packet before the record's time and that time is
+in the record and in the next packet too, and is counted twice; if packets
+stop for a while just then, so is the rain of that while.  And the console
+times its records by its own clock where most drivers stamp packets with the
+computer's, so rain within the difference between the two (WeeWX lets it
+reach `max_drift`, 5 seconds by default) can be counted twice or missed.
+
+With software record generation WeeWX makes each record from the packets it
+saw, so the database has the same hole and there is nothing to recover.
 
 ## Only what you ask for
 
@@ -86,7 +130,9 @@ obstypes before accumulation.
 Accumulator priming happens on the first loop packet, not earlier — day
 accumulators come from the database's daily summary, the longer spans from
 day summaries plus archive records, and one continuous accumulator per
-rolling/trend period.
+rolling/trend period.  A rolling window takes the archive records that fall
+in it, except one that covers more time than the window itself: with
+5-minute records, `1m` to `4m` start from loop packets alone.
 
 A period's [span properties](field-reference.html#span-properties) are free
 of all this: `week.start` is a property of the week itself, not of anything

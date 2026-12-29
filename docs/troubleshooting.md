@@ -184,6 +184,15 @@ English — on an otherwise translated page, check the value side:
   was a defect fixed in 7.4.
 * **This needs loopdata 6.4 or later.**
 
+## Totals are short just after a restart
+
+Rain that fell while weewxd was down is missing from `day.rain.sum`,
+`24h.rain.sum` and the rest until the console's next archive record arrives,
+five minutes or so.  Then it appears on its own; see
+[After a restart](how-it-works.html#after-a-restart), which also says what a
+rolling window such as `24h` does not get back.  With software record
+generation it never appears, and WeeWX's own reports lack it too.
+
 ## Aggregate values look slightly off
 
 Check `[[LoopFrequency]] seconds`.  It is the weight given to each live
@@ -236,6 +245,7 @@ write; the errors all mean something you can act on.
 | `LoopData does not recognize how this WeeWX formats values; times and numbers will render under the locale weewxd runs, not the locale of the report.` | Written at startup.  LoopData renders each report's times and numbers under that report's own locale, so that a month name and a decimal point match the report's own pages; it does that by taking over one piece of WeeWX's formatting, and this WeeWX's does not look the way LoopData expects.  Nothing is lost — every field is still written, and times and numbers simply follow whichever locale weewxd itself runs under, as they did before 7.4.  Only a station whose reports set a `lang` that resolves to a different locale than weewxd's own sees any difference.  Please report it, naming your WeeWX version. |
 | `rsync_data: Caught exception <class>: <error>` | An rsync of `loop-data.txt` to the remote failed; the class and message say why.  Occasional timeouts are normal and are covered, with what to do about them, under [Syncing to a remote server](rsync.html#about-those-rsync-errors-in-the-log).  Constant failures mean the remote, the path or the ssh credentials — the local file is written either way. |
 | `Could not process a loop packet; LoopData will say when it recovers.` | Something failed while LoopData handled a loop packet: writing `loop-data.txt` (a full `/dev/shm` or a permission problem, most often), accumulating it, or setting up its upload (`enable = true` with no `remote_dir`, say; a failure rsync itself reports is the `rsync_data` line above, logged each time).  The exception and a traceback follow.  The rest of that packet's work is dropped — after a failed write, its upload too — and LoopData carries on with the next one.  Logged once however many packets fail in a row; when one succeeds again it says so (below).  If no recovery line follows, every packet is failing: fix what the exception names. |
+| `Could not rebuild the live totals after the restart; the next archive record will try again.` | The [second reading of the database](how-it-works.html#after-a-restart) that follows a restart failed; the exception and a traceback follow.  The file keeps updating from the totals LoopData already had, which lack what fell while weewxd was down.  If the line repeats at every archive record, fix what the exception names. |
 | `round requires a WeeWX with weeutil.weeutil.rounder` | A field used `round(n)` on a WeeWX too old to support it.  Drop the `round(n)`, or upgrade WeeWX. |
 | `LoopData thread is not running; loop packets are ignored from here on and the loop-data file will not update again.` | The thread that writes the file died, or never started — its traceback, or the `Error in LoopData setup` line, is above this one in the log and is the thing to fix.  (A failing packet no longer ends the thread; see `Could not process a loop packet` above.)  weewxd itself keeps running, so a page simply freezes at its last values.  Logged once; restart weewxd after fixing the cause. |
 | `Unable to shut down LoopData thread` | Written while weewxd was stopping, or rebuilding its engine after a driver error: the writer thread did not finish within twenty seconds, usually because it was in the middle of an rsync to a remote that was not answering.  The stop or restart goes ahead without it.  The one consequence is that a LoopData temp file may be left in `loop_data_dir`; it is harmless and can be deleted. |
@@ -270,6 +280,7 @@ write; the errors all mean something you can act on.
 | `Ignoring <field> for <period> time period as this observation has no day accumulator.` | An aggregate was requested for an observation WeeWX doesn't keep daily summaries for — see [aggregates via xtypes](field-reference.html#aggregates-via-xtypes-are-not-supported). |
 | `Cannot calculate windrun.` / `Cannot calculate beaufort.` | A packet lacked the wind data needed for that derivation.  Occasional lines are normal; constant ones mean your station isn't reporting wind. |
 | `LoopData is processing loop packets again, after <n> failed.` | Follows a `Could not process a loop packet` error: the cause went away, and the file is updating again.  `<n>` is how many packets were dropped in between. |
+| `Rebuilt the live totals at the <time> archive record, which covers the time weewxd was down (<n> seconds).` | Written once after each start on a station with hardware record generation, usually within one archive interval.  See [After a restart](how-it-works.html#after-a-restart). |
 | `skipping packet (<time>) with age: <seconds>` | An rsync was skipped because the data was older than `skip_if_older_than`.  Normal in moderation — see [Syncing to a remote server](rsync.html#about-those-rsync-errors-in-the-log). |
 | `Ignoring future-dated archive record: <record>` | An archive record timestamped in the future was skipped while seeding accumulators — usually a clock that has since been corrected. |
 | `time_delta of <n> specified, LoopData will use max value of 259200.` | A report's trend window exceeds three days; LoopData capped it.  See [the trend window](configuration.html#the-trend-window-time_delta). |

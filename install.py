@@ -290,7 +290,7 @@ def loader():
 class LoopDataInstaller(ExtensionInstaller):
     def __init__(self):
         super(LoopDataInstaller, self).__init__(
-            version = "8.0.7",
+            version = "8.0.8",
             name = 'loopdata',
             description = 'Loop statistics for real time reporting.',
             author = "John A Kline",

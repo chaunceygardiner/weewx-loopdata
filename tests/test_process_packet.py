@@ -13042,6 +13042,818 @@ class ProcessPacketTests(unittest.TestCase):
         tight = L.convert_windrose_bands([1.0, 1.02], km_conv, us_conv)
         self.assertLess(tight[0], tight[1])
 
+    class GapQueue:
+        """The service's queue, plus settled(): every item put has been taken
+        AND finished with, the consumer being back in get().  So the
+        simulated clock moves only between packets, never during a
+        rebuild."""
+        def __init__(self):
+            self.items = queue.SimpleQueue()
+            self.cond = threading.Condition()
+            self.put_count = self.taken = self.finished = 0
+        def put(self, item):
+            with self.cond:
+                self.put_count += 1
+            self.items.put(item)
+        def get(self):
+            with self.cond:
+                self.finished = self.taken
+                self.cond.notify_all()
+            item = self.items.get()
+            self.taken += 1
+            return item
+        def get_nowait(self):
+            return self.items.get_nowait()
+        def settled(self):
+            with self.cond:
+                return self.cond.wait_for(lambda: self.finished == self.put_count, timeout=20)
+
+    class GapStation:
+        """WeeWX's real engine, StdArchive and database around LoopData, with
+        a console that has archive memory and simulated weather.  Loop
+        packets every 10 s, records every 5 minutes, archive_delay 15 s, so a
+        record reaches weewxd at 20 s past its time.  Nothing sleeps: the
+        clock loopdata and the engine read is the console's.
+
+        weather maps a time to what differs from a calm day then.  It happens
+        whether or not weewxd is up, and the console's records are computed
+        from all of it, as a real console's are.
+
+        A run that starts off a multiple of 10 s has no packet on a record's
+        own time, which is the ordinary case."""
+        TICK = 10
+        CALM = {'windSpeed': 5.0, 'windDir': 180.0, 'windGust': 5.0, 'windGustDir': 180.0,
+                'rain': 0.0, 'rainRate': 0.0, 'outTemp': 50.0}
+
+        class Done(Exception):
+            """The simulated run is over."""
+
+        def __init__(self, tmp: str, fields: List[str], weather: Dict[int, Dict[str, float]],
+                record_generation: str = 'hardware') -> None:
+            self.config_dict = ProcessPacketTests._init_fixture(tmp, declare_sample=False)
+            self.config_dict['StdReport']['LoopDataReport']['LoopData'] = {'fields': {'gap': fields}}
+            self.config_dict['LoopData']['LoopFrequency'] = {'seconds': str(self.TICK)}
+            self.config_dict['StdArchive']['archive_delay'] = '15'
+            self.config_dict['StdArchive']['record_generation'] = record_generation
+            self.config_dict['Engine'] = {'Services': {
+                'archive_services': 'weewx.engine.StdArchive', 'report_services': 'user.loopdata.LoopData'}}
+            self.weather = weather
+            self.now = 0
+            self.files: Dict[int, Dict[str, Any]] = {}      # packet time -> the report's entry
+            self.on_service = lambda service: None          # a test's hook, before the engine runs
+            self.processor: Any = None
+            self.rain_since: Optional[int] = None           # with a total: the last packet's time, 0 before one
+            self.caught_up = threading.Event()              # the console has delivered its records
+
+        def packet(self, ts: int) -> Dict[str, Any]:
+            pkt = dict(self.CALM, dateTime=ts, usUnits=weewx.US)
+            pkt.update(self.weather.get(ts, {}))
+            if self.rain_since is not None:
+                # As the Vantage driver does it: the change in the console's
+                # own total since the packet before, None on the first.
+                pkt['rain'] = self.rain(self.rain_since, ts) if self.rain_since else None
+                self.rain_since = ts
+            return pkt
+
+        def rain(self, start: int, stop: int) -> float:
+            """What fell in (start, stop]."""
+            return sum(w.get('rain', 0.0) for ts, w in self.weather.items() if start < ts <= stop)
+
+        def record(self, start: int, stop: int) -> Dict[str, Any]:
+            """The console's record for (start, stop]."""
+            seen = [dict(self.CALM, **self.weather.get(ts, {}))
+                    for ts in range(start + self.TICK, stop + 1, self.TICK)]
+            def mean(obs):
+                return sum(s[obs] for s in seen) / len(seen)
+            return {'dateTime': stop, 'usUnits': weewx.US, 'interval': (stop - start) / 60.0,
+                    'windSpeed': mean('windSpeed'), 'windDir': 180.0,
+                    'windGust': max(s['windGust'] for s in seen), 'windGustDir': 180.0,
+                    'rain': self.rain(start, stop),
+                    'rainRate': max(s['rainRate'] for s in seen), 'outTemp': mean('outTemp')}
+
+        def database_sum(self, obs: str) -> float:
+            with weewx.manager.open_manager_with_config(self.config_dict, 'wx_binding') as dbm:
+                return dbm.getSql('SELECT SUM(%s) FROM archive' % obs)[0]
+
+        def run(self, start: int, stop: int, first_packet: int = 0,
+                silence: Tuple[int, int] = (0, 0), packet_every: int = 0) -> List[str]:
+            """weewxd from start to stop; returns loopdata's log, INFO and up.
+            No loop packet before first_packet, nor in the silence, when the
+            console cannot be reached.  packet_every, a multiple of 60, makes
+            it one packet that often, 20 s past the minute."""
+            import types
+            import weewx.drivers
+            import weewx.engine
+            from unittest import mock
+            L = user.loopdata
+            station = self
+            station.now = start
+            if station.rain_since is not None:
+                station.rain_since = 0
+            station.caught_up.clear()
+            work = ProcessPacketTests.GapQueue()
+
+            class Console(weewx.drivers.AbstractDevice):
+                hardware_name = 'Simulated'
+                archive_interval = 300
+                def getTime(self):
+                    return station.now
+                def genLoopPackets(self):
+                    while True:
+                        assert work.settled(), 'the LoopProcessor is stuck'
+                        station.now += station.TICK
+                        if station.now > stop:
+                            raise station.Done
+                        if station.now < first_packet or silence[0] < station.now <= silence[1]:
+                            continue
+                        if packet_every and station.now % packet_every != 20:
+                            continue
+                        yield station.packet(station.now)
+                def genArchiveRecords(self, since_ts):
+                    since = int(since_ts or start - 300)
+                    ts = first = (since // 300 + 1) * 300
+                    while ts <= station.now:
+                        yield station.record(max(since, ts - 300), ts)
+                        ts += 300
+                    if ts > first:
+                        station.caught_up.set()     # every record above is saved
+                genStartupRecords = genArchiveRecords
+
+            class Engine(weewx.engine.StdEngine):
+                def setupStation(self, config_dict):
+                    self.console = Console()
+                    self.stn_info = weewx.station.StationInfo(altitude=['700', 'foot'],
+                        latitude='37.4', longitude='-122.1', location='Test', station_url='')
+
+            clock = types.ModuleType('time')
+            clock.__dict__.update(time.__dict__)
+            setattr(clock, 'time', lambda: station.now)
+            real_write = L.LoopProcessor.write_packet_to_file
+            real_init = L.LoopProcessor.__init__
+            def write(pkt, *args):
+                station.files[station.now] = dict(pkt['LoopDataReport'])
+                return real_write(pkt, *args)
+            def init(processor, *args, **kwargs):
+                real_init(processor, *args, **kwargs)
+                station.processor = processor
+
+            lines: List[str] = []
+            handler = logging.Handler(logging.INFO)
+            setattr(handler, 'emit', lambda record: lines.append(
+                '%s %s' % (record.levelname, record.getMessage())))
+            logger = logging.getLogger('user.loopdata')
+            level, propagate = logger.level, logger.propagate
+            with mock.patch.object(L, 'time', clock), \
+                    mock.patch.object(weewx.engine, 'time', clock), \
+                    mock.patch.object(L.LoopProcessor, 'write_packet_to_file', staticmethod(write)), \
+                    mock.patch.object(L.LoopProcessor, '__init__', init), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                logger.addHandler(handler)
+                logger.setLevel(logging.INFO)
+                logger.propagate = False
+                try:
+                    engine = Engine(self.config_dict)
+                    service, = [s for s in engine.service_obj if isinstance(s, L.LoopData)]
+                    service.cfg.queue = work
+                    self.on_service(service)
+                    try:
+                        engine.run()
+                    except self.Done:
+                        pass
+                finally:
+                    logger.removeHandler(handler)
+                    logger.setLevel(level)
+                    logger.propagate = propagate
+            return lines
+
+    @staticmethod
+    def _gap_clock(day: Tuple[int, int, int] = (2026, 12, 9)) -> Any:
+        """hour, minute, second -> epoch on that day, Pacific time."""
+        os.environ['TZ'] = 'America/Los_Angeles'
+        time.tzset()
+        return lambda h, m, s=0: int(time.mktime(day + (h, m, s, 0, 0, -1)))
+
+    FIXED_PERIODS = ('hour', 'day', 'week', 'month', 'year', 'rainyear', 'alltime')
+
+    def test_station_with_no_database_starts(self):
+        """Spec (8.0.8): StdArchive creates the database at STARTUP, after
+        every service has loaded, so LoopData must load without one.  (On a
+        default install StdWXCalculate has created it; it is not among this
+        station's services.)"""
+        T = self._gap_clock()
+        with tempfile.TemporaryDirectory() as tmp:
+            station = self.GapStation(tmp, ['day.rain.sum.raw'], {T(10, 0, 30): {'rain': 0.02}})
+            database = os.path.join(tmp, 'archive', 'weewx.sdb')
+            os.remove(database)
+            lines = station.run(T(10, 0), T(10, 1))
+            self.assertTrue(os.path.exists(database))
+            self.assertAlmostEqual(station.files[T(10, 1)]['day.rain.sum.raw'], 0.02)
+            self.assertEqual([l for l in lines if not l.startswith('INFO')], [])
+
+    def test_totals_are_whole_after_a_restart(self):
+        """Spec (8.0.8): weewxd is down from 10:03 to 10:04 and it rains, with
+        a gust, at 10:03:30.  The console's 10:05 record covers that, and is
+        saved at 10:05:20; from then on every total holds the rain, as
+        WeeWX's own database does.  Expected values are the simulated
+        weather's own sums and peaks.
+
+        Through 8.0.7 loopdata took only the record's timestamp, so the rain
+        was missing from day until midnight and from alltime until the next
+        restart."""
+        T = self._gap_clock()
+        weather = {
+            T(9, 40):     {'rain': 0.01},                       # in a record before the restart
+            T(10, 3, 30): {'rain': 0.10, 'rainRate': 2.0, 'windGust': 30.0},    # weewxd down
+            # Peaks the packets see and the 10:05 record averages away.
+            T(10, 4, 30): {'outTemp': 99.0, 'windSpeed': 25.0},
+            T(10, 5, 0):  {'rain': 0.02},                       # a record covers (start, R]: in it
+            T(10, 5, 10): {'rain': 0.04},                       # after it, before it is saved
+            T(10, 6, 0):  {'rain': 0.08},
+        }
+        rolling = ('1h', '24h')
+        periods = self.FIXED_PERIODS + rolling
+        fields = ['%s.%s.raw' % (p, f) for p in periods for f in (
+            'rain.sum', 'rainRate.max', 'windGust.max', 'outTemp.max', 'windSpeed.max')]
+        fields += ['1m.outTemp.max.raw', 'day.windrose.time', '24h.windrose.time', '1m.windrose.time',
+                   'alltime.start.raw']
+        with tempfile.TemporaryDirectory() as tmp:
+            station = self.GapStation(tmp, fields, weather)
+            station.run(T(9, 30), T(10, 3))
+            station.files.clear()
+            lines = station.run(T(10, 4), T(10, 7))
+            files = station.files
+
+            # The 10:05:20 packet arrives, then the record is saved, so the
+            # 10:05:30 file is the first after the rebuild.
+            before, after = files[T(10, 5, 20)], files[T(10, 5, 30)]
+            for p in periods:
+                # hour and the rest hold what the packets brought: the hole.
+                self.assertAlmostEqual(before[p + '.rain.sum.raw'],
+                    (0.06 if p == 'hour' else 0.07), msg=p)
+                self.assertAlmostEqual(after[p + '.rain.sum.raw'],
+                    (0.16 if p == 'hour' else 0.17), msg=p)
+                # In a rolling window only the total is recovered.
+                self.assertEqual(after[p + '.rainRate.max.raw'], 0.0 if p in rolling else 2.0, p)
+                self.assertEqual(after[p + '.windGust.max.raw'], 5.0 if p in rolling else 30.0, p)
+                self.assertAlmostEqual(files[T(10, 7)][p + '.rain.sum.raw'],
+                    (0.24 if p == 'hour' else 0.25), msg=p)
+            # Nor does any period lose a high its packets saw.
+            for ts, entry in files.items():
+                if ts >= T(10, 4, 30):
+                    for p in periods:
+                        self.assertEqual(entry[p + '.outTemp.max.raw'], 99.0, (p, ts))
+                        self.assertEqual(entry[p + '.windSpeed.max.raw'], 25.0, (p, ts))
+            self.assertEqual(files[T(10, 5, 20)]['1m.outTemp.max.raw'], 99.0)
+            self.assertEqual(after['1m.outTemp.max.raw'], 50.0)
+            self.assertEqual(sum(after['1m.windrose.time']), 60.0)
+            # Windrose time is elapsed time: the minute weewxd was down is in
+            # the record.  Records begin at 9:25.
+            self.assertEqual(sum(after['day.windrose.time']), T(10, 5, 30) - T(9, 25))
+            self.assertEqual(sum(after['24h.windrose.time']), sum(before['24h.windrose.time']) + 10)
+            self.assertEqual(after['alltime.start.raw'], before['alltime.start.raw'])
+
+            self.assertEqual(len([l for l in lines if 'Rebuilt the live totals' in l]), 1, lines)
+            self.assertEqual([l for l in lines if not l.startswith('INFO')], [])
+            self.assertIsNone(station.processor.restart_gap)
+
+    def test_a_record_longer_than_a_rolling_window_stays_out_of_it(self):
+        """Spec (8.0.8): a record enters a rolling window whole, at its end
+        time, so a 5-minute one put five minutes of rain in 1m, and a gust
+        from before the window began.  The first-packet build puts no record
+        in a window shorter than itself; a 5m window still takes one.
+        Expected values for the short windows are the simulated weather
+        inside each window since weewxd started, and in 4m the 0.10 that fell
+        while weewxd was down, from the 10:05 record until the middle of that
+        time (10:02:25) is four minutes old."""
+        T = self._gap_clock()
+        short = {'1m': 60, '2m': 120, '4m': 240}
+        fields = ['%s.%s.raw' % (p, f) for p in list(short) + ['5m'] for f in ('rain.sum', 'windGust.max')]
+        fields += ['1m.windrose.time', '5m.windrose.time']
+        weather = {
+            T(10, 1):     {'rain': 0.10, 'windGust': 30.0},     # in the 10:05 record; before every short window
+            T(10, 4, 50): {'rain': 0.03, 'windGust': 12.0},     # a live packet the rebuild's record covers
+        }
+        # weewxd back at 10:04:40, so the 10:05 record rebuilds; and at
+        # 10:05:10, so the first-packet build finds it in the database.
+        for name, up, rebuilt in (('rebuild', T(10, 4, 40), True), ('startup', T(10, 5, 10), False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                station = self.GapStation(tmp, fields, weather)
+                station.run(T(9, 50), T(10, 3))
+                station.files.clear()
+                lines = station.run(up, T(10, 8))
+                self.assertEqual(any('Rebuilt the live totals' in l for l in lines), rebuilt)
+                self.assertEqual(len(station.files), (T(10, 8) - up) // 10)
+                for ts, entry in station.files.items():
+                    for p, seconds in short.items():
+                        seen = [station.packet(s) for s in range(max(up, ts - seconds) + 10, ts + 1, 10)]
+                        missed = 0.10 if rebuilt and p == '4m' and T(10, 5, 20) < ts < T(10, 6, 25) else 0.0
+                        self.assertAlmostEqual(entry[p + '.rain.sum.raw'], sum(s['rain'] for s in seen) + missed,
+                                               msg=(p, ts - up))
+                        self.assertEqual(entry[p + '.windGust.max.raw'], max(s['windGust'] for s in seen),
+                                         (p, ts - up))
+                    self.assertAlmostEqual(sum(entry['1m.windrose.time']), min(60, ts - up))
+                # 5m has the rain of the record's five minutes either way, and
+                # its time where it took the record itself.
+                self.assertAlmostEqual(station.files[T(10, 5, 30)]['5m.rain.sum.raw'], 0.13)
+                if not rebuilt:
+                    self.assertGreaterEqual(sum(station.files[T(10, 5, 30)]['5m.windrose.time']), 300)
+
+    def test_restart_gap_waits_for_a_record_that_covers_it(self):
+        """Spec (8.0.8): the 10:05 record is older than the first packet
+        (10:05:10), so it does not cover all of the time missed and changes
+        nothing; the 10:10 record does the rebuild.
+
+        The 5m window is left as the packets made it."""
+        T = self._gap_clock()
+        weather = {T(10, 4, 30): {'rain': 0.10}, T(10, 5, 10): {'rain': 0.02}, T(10, 5, 40): {'outTemp': 99.0}}
+        with tempfile.TemporaryDirectory() as tmp:
+            station = self.GapStation(tmp, ['day.rain.sum.raw', '5m.outTemp.max.raw', '5m.windrose.time'], weather)
+            station.run(T(9, 50), T(10, 4))
+            lines = station.run(T(10, 4, 50), T(10, 11), first_packet=T(10, 5, 10))
+            rain = {ts: entry['day.rain.sum.raw'] for ts, entry in station.files.items()}
+            self.assertAlmostEqual(rain[T(10, 10, 20)], 0.02)
+            self.assertAlmostEqual(rain[T(10, 10, 30)], 0.12)
+            self.assertEqual(station.files[T(10, 10, 30)]['5m.outTemp.max.raw'], 99.0)
+            self.assertAlmostEqual(sum(station.files[T(10, 10, 30)]['5m.windrose.time']), 300)
+            self.assertAlmostEqual(rain[T(10, 11)], station.database_sum('rain'))
+            self.assertEqual(len([l for l in lines if 'Rebuilt the live totals' in l]), 1, lines)
+
+    def test_restart_gap_across_a_year_end(self):
+        """Spec (8.0.8): the first packet is at 23:58:10 on December 31 and
+        the record that covers the restart is midnight's, which belongs to
+        the old day, month and year.  By the time it is saved the live
+        periods have rolled, and they must not take the old day's rain;
+        alltime and 24h must."""
+        T = self._gap_clock((2026, 12, 31))
+        weather = {T(23, 57, 30): {'rain': 0.10}, T(24, 0, 10): {'rain': 0.02, 'outTemp': 60.0}}
+        rolled = ('hour', 'day', 'month', 'year')
+        fields = [p + f for p in rolled + ('alltime', '24h', 'rainyear')
+                  for f in ('.rain.sum.raw', '.outTemp.max.raw')]
+        with tempfile.TemporaryDirectory() as tmp:
+            station = self.GapStation(tmp, fields, weather)
+            # Rain years begin in October here, so this one does not roll.
+            station.config_dict['Station']['rain_year_start'] = '10'
+            station.run(T(23, 30), T(23, 57))
+            lines = station.run(T(23, 58), T(24, 1))
+            self.assertEqual(len([l for l in lines if 'Rebuilt the live totals' in l]), 1, lines)
+            for ts in (T(24, 0, 20), T(24, 0, 30), T(24, 1)):
+                for p in rolled:
+                    self.assertAlmostEqual(station.files[ts][p + '.rain.sum.raw'], 0.02, msg=p)
+                    self.assertEqual(station.files[ts][p + '.outTemp.max.raw'], 60.0, p)
+            for p in ('alltime', '24h', 'rainyear'):
+                self.assertAlmostEqual(station.files[T(24, 0, 20)][p + '.rain.sum.raw'], 0.02, msg=p)
+                self.assertAlmostEqual(station.files[T(24, 0, 30)][p + '.rain.sum.raw'], 0.12, msg=p)
+
+    def _watch_builds(self, station: Any) -> List[Tuple[int, int, bool]]:
+        """Every build the service makes, as (as_of, the clock, whether a
+        record was saved while it ran).  The build is held 0.2 s, or until a
+        record is saved: a rebuild that WeeWX can write during is caught, and
+        one that it cannot costs the 0.2 s that proves it."""
+        builds: List[Tuple[int, int, bool]] = []
+        def watch(service):
+            build = service.build_accumulators
+            def watched(dbm, as_of, **kwargs):
+                overlapped = False
+                clock = station.now
+                if builds:              # not the first packet's, on the engine thread
+                    station.caught_up.clear()
+                    overlapped = station.caught_up.wait(0.2)
+                builds.append((as_of, clock, overlapped))
+                return build(dbm, as_of, **kwargs)
+            service.build_accumulators = watched
+        station.on_service = watch
+        return builds
+
+    def test_restart_gap_when_records_arrive_together(self):
+        """Spec (8.0.8): the console goes unreachable soon after a restart
+        and then delivers three records at once.  WeeWX saves them one after
+        another, and the rebuild waits until it has: one rebuild, as of the
+        last, which holds all the rain the database does, and nothing written
+        while it reads.  Rebuilding at the first record's stamp missed the
+        rain in the second.
+
+        A record that is not the database's last is refused before anything
+        is built: that is a processor running behind."""
+        T = self._gap_clock()
+        weather = {T(10, 3, 30): {'rain': 0.10}, T(10, 5, 10): {'rain': 0.04}, T(10, 12): {'rain': 0.50}}
+        with tempfile.TemporaryDirectory() as tmp:
+            station = self.GapStation(tmp, ['day.rain.sum.raw'], weather)
+            station.run(T(9, 50), T(10, 3))
+            builds = self._watch_builds(station)
+            station.run(T(10, 4), T(10, 16), silence=(T(10, 5, 10), T(10, 15, 10)))
+            self.assertEqual(builds, [(T(10, 4, 10), T(10, 4, 10), False), (T(10, 15), T(10, 15, 20), False)])
+            self.assertAlmostEqual(station.files[T(10, 16)]['day.rain.sum.raw'], 0.64)
+            self.assertAlmostEqual(station.database_sum('rain'), 0.64)
+
+            self.assertIsNone(station.processor.rebuild(T(10, 10), T(10, 0)))
+            self.assertEqual(len(builds), 2)
+            self.assertIsNotNone(station.processor.rebuild(T(10, 15), T(10, 0)))
+
+    def test_restart_gap_when_the_console_goes_quiet_after_the_record(self):
+        """Spec (8.0.8): the rebuild does not wait for another packet.  Here
+        the console goes quiet right after the 10:05 record, for so long that
+        the packet that ends the silence also ends the loop, and WeeWX saves
+        records behind it.  A rebuild at that packet would read while WeeWX
+        writes."""
+        T = self._gap_clock()
+        weather = {T(10, 3, 30): {'rain': 0.10}}
+        with tempfile.TemporaryDirectory() as tmp:
+            station = self.GapStation(tmp, ['day.rain.sum.raw'], weather)
+            station.run(T(9, 50), T(10, 3))
+            builds = self._watch_builds(station)
+            station.run(T(10, 4), T(10, 16), silence=(T(10, 5, 20), T(10, 15, 10)))
+            self.assertEqual(builds, [(T(10, 4, 10), T(10, 4, 10), False), (T(10, 5), T(10, 5, 20), False)])
+            self.assertAlmostEqual(station.files[T(10, 15, 20)]['day.rain.sum.raw'], 0.10)
+
+    def test_restart_gap_when_every_packet_ends_the_loop(self):
+        """Spec (8.0.8): a driver that sends one packet per archive interval.
+        WeeWX saves a record behind every packet, so there is never a packet
+        with no write after it."""
+        T = self._gap_clock()
+        weather = {T(10, 3, 30): {'rain': 0.10}}
+        with tempfile.TemporaryDirectory() as tmp:
+            station = self.GapStation(tmp, ['day.rain.sum.raw'], weather)
+            station.run(T(9, 50), T(10, 3))
+            builds = self._watch_builds(station)
+            station.run(T(10, 4), T(10, 21), packet_every=300)
+            # Packets at 10:05:20, 10:10:20 ...: the first record at or after
+            # the first packet is 10:10's, behind the second packet.
+            self.assertEqual(builds, [(T(10, 5, 20), T(10, 5, 20), False), (T(10, 10), T(10, 10, 20), False)])
+            self.assertAlmostEqual(station.files[T(10, 15, 20)]['day.rain.sum.raw'], 0.10)
+
+    def test_restart_gap_when_a_record_lands_during_the_build(self):
+        """Spec (8.0.8): a record written while the rebuild reads the
+        database makes the result wrong -- its packets are held too, and
+        would be counted twice -- so the rebuild is thrown away and the next
+        record does it.  The record lands from inside the build, after the
+        first look at the database's last record.  At the top of an hour it
+        falls outside the hour being built, where WeeWX raises OutOfSpan:
+        the same case, so not an error in the log."""
+        T = self._gap_clock()
+        for hour, minute in ((10, 5), (11, 0)):
+            R = T(hour, minute)
+            weather = {R - 90: {'rain': 0.10}, R + 10: {'rain': 0.03}}
+            with self.subTest(minute=minute), tempfile.TemporaryDirectory() as tmp:
+                station = self.GapStation(tmp, ['day.rain.sum.raw', 'hour.rain.sum.raw'], weather)
+                station.run(R - 900, R - 120)
+                landed: List[int] = []
+                def land(service):
+                    build = service.build_accumulators
+                    def built(dbm, as_of, **kwargs):
+                        if as_of == R:
+                            with weewx.manager.open_manager_with_config(station.config_dict, 'wx_binding') as other:
+                                other.addRecord(station.record(R, R + 20))
+                            landed.append(as_of)
+                        return build(dbm, as_of, **kwargs)
+                    service.build_accumulators = built
+                station.on_service = land
+                lines = station.run(R - 60, R + 360)
+                self.assertEqual(landed, [R])
+                rain = {ts: entry['day.rain.sum.raw'] for ts, entry in station.files.items()}
+                self.assertAlmostEqual(rain[R + 30], 0.03)      # the old totals, still short
+                self.assertAlmostEqual(rain[R + 330], 0.13)
+                self.assertAlmostEqual(station.database_sum('rain'), 0.13)
+                self.assertEqual(len([l for l in lines if 'Rebuilt the live totals' in l]), 1, lines)
+                self.assertEqual([l for l in lines if not l.startswith('INFO')], [])
+
+    def test_restart_gap_rebuild_that_fails(self):
+        """Spec (8.0.8): a rebuild that raises is logged, costs no packet and
+        leaves the old totals running; the next record tries again."""
+        T = self._gap_clock()
+        weather = {T(10, 3, 30): {'rain': 0.10}, T(10, 6): {'rain': 0.03}}
+        with tempfile.TemporaryDirectory() as tmp:
+            station = self.GapStation(tmp, ['day.rain.sum.raw'], weather)
+            station.run(T(9, 50), T(10, 3))
+            def fail_once(service):
+                build = service.build_accumulators
+                def built(dbm, as_of, **kwargs):
+                    if as_of == T(10, 5):
+                        raise weewx.WeeWxIOError('database is locked')
+                    return build(dbm, as_of, **kwargs)
+                service.build_accumulators = built
+            station.on_service = fail_once
+            station.files.clear()
+            lines = station.run(T(10, 4), T(10, 11))
+            self.assertEqual(sorted(station.files), list(range(T(10, 4, 10), T(10, 11) + 1, 10)))
+            self.assertAlmostEqual(station.files[T(10, 10, 20)]['day.rain.sum.raw'], 0.03)
+            self.assertAlmostEqual(station.files[T(10, 10, 30)]['day.rain.sum.raw'], 0.13)
+            errors = [l for l in lines if l.startswith('ERROR') and 'Could not rebuild the live totals' in l]
+            self.assertEqual(len(errors), 1, lines)
+            self.assertIn('database is locked', errors[0])
+
+    def test_restart_gap_with_a_rolling_period_refused_whole(self):
+        """Spec (8.0.8): the only field declared for 24h is an xtype with no
+        daily summary, so the build refuses it; that must not fail the
+        rebuild, which every other period depends on."""
+        T = self._gap_clock()
+        weather = {T(10, 3, 30): {'rain': 0.10}}
+        fields = ['day.rain.sum.raw', '1h.rain.sum.raw', '24h.pm2_5_aqi.max.raw']
+        with tempfile.TemporaryDirectory() as tmp:
+            station = self.GapStation(tmp, fields, weather)
+            station.run(T(9, 50), T(10, 3))
+            lines = station.run(T(10, 4), T(10, 6))
+            self.assertEqual([l for l in lines if not l.startswith('INFO')], [])
+            for field in fields[:2]:
+                self.assertAlmostEqual(station.files[T(10, 6)][field], 0.10)
+            self.assertNotIn(fields[2], station.files[T(10, 6)])
+
+    def test_restart_gap_in_rolling_totals(self):
+        """Spec (8.0.8): weewxd comes up with four minutes of the archive
+        interval left and sees two bucket tips; the console's record says
+        0.03, so one tip was missed.  Every rolling window that reaches back
+        to the middle of the time missed is given that 0.01, and loses it
+        when that moment is older than the window.  The rain is reported as
+        the change in a total, as a Vantage's is, and no packet falls on a
+        record's time."""
+        T = self._gap_clock()
+        weather = {T(9, 58): {'rain': 0.05}, T(10, 0, 30): {'rain': 0.01},
+                   T(10, 2): {'rain': 0.01}, T(10, 3): {'rain': 0.01}, T(10, 7): {'rain': 0.02}}
+        with tempfile.TemporaryDirectory() as tmp:
+            station = self.GapStation(tmp, [p + '.rain.sum.raw' for p in ('4m', '10m', '1h', '24h', 'day')], weather)
+            station.rain_since = 0
+            station.run(T(9, 50, 5), T(10, 0, 25))
+            station.files.clear()
+            station.run(T(10, 0, 55), T(10, 12))
+            def rain(period, *when):
+                return station.files[T(10, *when)][period + '.rain.sum.raw']
+            for p in ('1h', '24h', 'day'):
+                self.assertAlmostEqual(rain(p, 5, 15), 0.07, msg=p)     # the record arrives behind this packet
+                self.assertAlmostEqual(rain(p, 5, 25), 0.08, msg=p)
+                self.assertAlmostEqual(rain(p, 11, 55), 0.10, msg=p)
+            # The middle of 10:00:00 (the last record) to 10:01:05 (the first
+            # packet) is 10:00:32.  The 0.05 is in the 10:00 record.
+            self.assertAlmostEqual(rain('10m', 5, 25), 0.08)
+            self.assertAlmostEqual(rain('10m', 10, 25), 0.05)
+            self.assertAlmostEqual(rain('10m', 10, 35), 0.04)
+            self.assertAlmostEqual(rain('4m', 5, 25), 0.02)
+
+    def test_restart_gap_leaves_the_rest_of_a_rolling_window_alone(self):
+        """Spec (8.0.8): but for the totals, a rolling window or trend is
+        what it would be had no record come: averages, highs and lows, wind,
+        windroses.  The oracle is the same restart with the fill turned
+        off."""
+        T = self._gap_clock()
+        weather = {ts: {'outTemp': 40.0 + (ts // 10 * 7) % 23, 'windSpeed': float(ts // 10 * 5 % 17),
+                        'windGust': float(ts // 10 * 5 % 17) + 3, 'windDir': float(ts // 10 * 31 % 360),
+                        'rain': 0.01 * (ts // 10 % 3)}
+                   for ts in range(T(9, 50), T(10, 8), 10)}
+        fields = ['%s.%s.raw' % (p, f) for p in ('1m', '5m', '10m', '24h') for f in (
+            'outTemp.avg', 'outTemp.min', 'outTemp.max', 'outTemp.maxtime', 'windGust.max', 'wind.rms',
+            'wind.vecavg', 'wind.vecdir', 'wind.max', 'rain.max', 'rain.count', 'rain.avg')]
+        fields += ['trend.outTemp.raw', '10m.windrose.time', '24h.windrose.sum', '10m.rain.sum.raw', 'day.rain.sum.raw']
+        runs = []
+        for filled in (True, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                station = self.GapStation(tmp, fields, weather)
+                station.run(T(9, 50), T(10, 3))
+                station.files.clear()
+                if not filled:
+                    station.on_service = lambda service: setattr(service, 'archive_records_are_ours', False)
+                lines = station.run(T(10, 4), T(10, 7))
+                self.assertEqual(any('Rebuilt the live totals' in l for l in lines), filled)
+                runs.append(station.files)
+        self.assertEqual(sorted(runs[0]), sorted(runs[1]))
+        for ts in runs[0]:
+            with_fill, without = [{f: v for f, v in run[ts].items() if '.rain.sum.' not in f} for run in runs]
+            self.assertEqual(with_fill, without, ts - T(10, 4))
+        for f in ('10m.rain.sum.raw', 'day.rain.sum.raw'):
+            self.assertGreater(runs[0][T(10, 7)][f], runs[1][T(10, 7)][f] + 0.01)
+
+    def test_restart_gap_in_rolling_totals_from_several_records(self):
+        """Spec (8.0.8): each record's missed rain is dated within that
+        record's own time, so it is in the windows that reach back to it and
+        in no other.  Several records arrive at once when WeeWX does not
+        catch up at startup, and when packets stop across a record."""
+        T = self._gap_clock()
+        with self.subTest('no_catchup'), tempfile.TemporaryDirectory() as tmp:
+            weather = {T(8, 10): {'rain': 0.30}, T(9, 30): {'rain': 0.50}}
+            station = self.GapStation(tmp, [p + '.rain.sum.raw' for p in ('1h', '90m', '24h', 'day')], weather)
+            station.run(T(7, 50), T(8, 3))
+            station.config_dict['StdArchive']['no_catchup'] = 'true'
+            station.run(T(10, 4), T(10, 30))
+            def rain(period, *when):
+                return station.files[T(*when)][period + '.rain.sum.raw']
+            self.assertAlmostEqual(rain('day', 10, 5, 20), 0.0)         # nothing was caught up
+            for period, inches in (('1h', 0.50), ('90m', 0.50), ('24h', 0.80), ('day', 0.80)):
+                self.assertAlmostEqual(rain(period, 10, 5, 30), inches, msg=period)
+            # In the 9:30 record, 9:25 to 9:30: dated 9:27:30.
+            self.assertAlmostEqual(rain('1h', 10, 27, 20), 0.50)
+            self.assertAlmostEqual(rain('1h', 10, 27, 30), 0.0)
+        with self.subTest('packets stop'), tempfile.TemporaryDirectory() as tmp:
+            weather = {T(10, 3, 30): {'rain': 0.10}, T(10, 12): {'rain': 0.50}}
+            station = self.GapStation(tmp, ['10m.rain.sum.raw', '15m.rain.sum.raw'], weather)
+            station.run(T(9, 50), T(10, 3))
+            station.run(T(10, 4), T(10, 24), silence=(T(10, 5, 10), T(10, 15, 10)))
+            # 0.10 is dated 10:02:05, between 10:00 and the first packet, and
+            # 0.50 is dated 10:12:30.
+            for when, ten, fifteen in (((10, 15, 30), 0.50, 0.60), ((10, 17), 0.50, 0.60),
+                                       ((10, 17, 10), 0.50, 0.50), ((10, 22, 20), 0.50, 0.50),
+                                       ((10, 22, 30), 0.0, 0.50)):
+                self.assertAlmostEqual(station.files[T(*when)]['10m.rain.sum.raw'], ten, msg=when)
+                self.assertAlmostEqual(station.files[T(*when)]['15m.rain.sum.raw'], fifteen, msg=when)
+
+    def test_restart_gap_missed_totals(self):
+        """Spec (8.0.8): each record less its packets, for the observations
+        WeeWX totals and no others, in the accumulators' unit system, never
+        below zero."""
+        def missed(records, packets, obstypes={'rain', 'ET', 'outTemp'}, units=weewx.US, last=0, first=100):
+            return [(ts, obs, round(amount, 6)) for ts, obs, amount in
+                user.loopdata.LoopProcessor.missed_totals(
+                    [dict(rec, dateTime=ts, interval=5, usUnits=weewx.US) for ts, rec in records],
+                    [dict(pkt, dateTime=ts, usUnits=weewx.US) for ts, pkt in packets],
+                    obstypes, units, last, first)]
+        # The first record from its start to the first packet; the second whole.
+        self.assertEqual(
+            missed([(300, {'rain': 0.02, 'ET': 0.0, 'outTemp': 50.0}), (600, {'rain': 0.03, 'ET': 0.004, 'outTemp': 60.0})],
+                   [(100, {'rain': None}), (300, {'rain': 0.01}), (310, {'outTemp': 40.0}), (600, {'rain': 0.01, 'ET': 0.001})]),
+            [(50.0, 'rain', 0.01), (450.0, 'ET', 0.003), (450.0, 'rain', 0.02)])
+        # A record from before the first packet altogether.
+        self.assertEqual(missed([(300, {'rain': 0.02}), (600, {'rain': 0.0})], [], {'rain'}, first=500),
+                         [(150.0, 'rain', 0.02)])
+        # The archive before last_record has a hole: a record covers its interval.
+        self.assertEqual(missed([(3000, {'rain': 0.02})], [], {'rain'}, first=2900), [(2800.0, 'rain', 0.02)])
+        # More in the packets than the record: nothing is taken away...
+        self.assertEqual(missed([(300, {'rain': 0.01})], [(200, {'rain': 0.03})], {'rain'}), [])
+        # ...and what fell just before a record's time, and came in the packet
+        # after it, is not missed.
+        self.assertEqual(missed([(300, {'rain': 0.05}), (600, {'rain': 0.0})], [(302, {'rain': 0.01})], {'rain'}),
+                         [(50.0, 'rain', 0.04)])
+        # A record that lacks the value is passed over, and the rest count.
+        self.assertEqual(
+            missed([(300, {'rain': 0.04}), (600, {'rain': None}), (900, {'rain': 0.01})], [(700, {'rain': 0.02})], {'rain'}),
+            [(50.0, 'rain', 0.04)])
+        # A value that is no number is none, declared or not, converted or not.
+        self.assertEqual(missed([(300, {'rain': 0.03})], [(200, {'rain': ''}), (210, {'rain': 0.01})], {'rain'}),
+                         [(50.0, 'rain', 0.02)])
+        self.assertEqual(missed([(300, {'rain': 1.0, 'outTemp': ''})], [(200, {'outTemp': ''})], {'rain'}, weewx.METRIC),
+                         [(50.0, 'rain', 2.54)])
+        self.assertEqual(missed([(300, {'rain': 1.0})], [(200, {'rain': 0.5})], {'rain'}, weewx.METRIC),
+                         [(50.0, 'rain', 1.27)])
+
+    def test_restart_gap_with_a_metric_database(self):
+        """Spec (8.0.8): the driver reports inches and the database holds
+        centimeters; the totals come out in the report's unit, as before."""
+        T = self._gap_clock()
+        weather = {T(10, 3, 30): {'rain': 0.10}, T(10, 4, 30): {'rain': 0.02}, T(10, 5, 10): {'rain': 0.03}}
+        with tempfile.TemporaryDirectory() as tmp:
+            station = self.GapStation(tmp, ['day.rain.sum.raw', '10m.rain.sum.raw'], weather)
+            station.config_dict['StdConvert']['target_unit'] = 'METRIC'
+            station.config_dict['Engine']['Services']['data_services'] = 'weewx.engine.StdConvert'
+            station.run(T(9, 50), T(10, 3))
+            station.run(T(10, 4), T(10, 6))
+            self.assertAlmostEqual(station.database_sum('rain'), 0.12 * 2.54)
+            for f in ('day.rain.sum.raw', '10m.rain.sum.raw'):
+                self.assertAlmostEqual(station.files[T(10, 6)][f], 0.15, msg=f)
+
+    def test_restart_gap_when_the_clock_is_set_back(self):
+        """Spec (8.0.8): the computer's clock is 80 s ahead until 10:04:40,
+        so rain at 10:04:30, which the 10:05 record covers, comes in a packet
+        dated 10:05:50.  It is counted once, in day and in 24h.
+
+        An older WeeWX, its archive period moved on by those packets, asks
+        for the 10:05 record with the 10:10 one."""
+        T = self._gap_clock()
+        weather = {T(10, 3, 30): {'rain': 0.10}, T(10, 4, 30): {'rain': 0.02}, T(10, 5, 10): {'rain': 0.03}}
+        with tempfile.TemporaryDirectory() as tmp:
+            station = self.GapStation(tmp, ['day.rain.sum.raw', '24h.rain.sum.raw'], weather)
+            station.run(T(9, 50), T(10, 3))
+            true_packet = station.packet
+            setattr(station, 'packet', lambda ts: dict(true_packet(ts),
+                dateTime=ts + 80 if T(10, 4) < ts <= T(10, 4, 40) else ts))
+            lines = station.run(T(10, 4), T(10, 12))
+            self.assertEqual(len([l for l in lines if 'Rebuilt the live totals' in l]), 1, lines)
+            for f in ('day.rain.sum.raw', '24h.rain.sum.raw'):
+                self.assertAlmostEqual(station.files[T(10, 12)][f], 0.15, msg=f)
+
+    def test_restart_gap_when_a_packet_was_let_go(self):
+        """Spec (8.0.8): with a packet let go there is no telling what the
+        packets held, so a rolling total is left as it is.  day, which needs
+        only the packets newer than the record, is whole."""
+        from unittest import mock
+        T = self._gap_clock()
+        weather = {T(10, 3, 30): {'rain': 0.10}, T(10, 4, 10): {'rain': 0.02}, T(10, 5, 10): {'rain': 0.03}}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(user.loopdata, 'RESTART_GAP_PACKETS', 5):
+            station = self.GapStation(tmp, ['day.rain.sum.raw', '10m.rain.sum.raw'], weather)
+            station.run(T(9, 50), T(10, 3))
+            station.run(T(10, 4), T(10, 6))
+            self.assertAlmostEqual(station.files[T(10, 6)]['day.rain.sum.raw'], 0.15)
+            self.assertAlmostEqual(station.files[T(10, 6)]['10m.rain.sum.raw'], 0.05)
+
+    def test_restart_gap_with_software_records(self):
+        """Spec (8.0.8): WeeWX makes a software record from the packets it
+        saw, so the database has the same hole and there is nothing to
+        rebuild from; the first such record ends the wait.  loopdata agrees
+        with the database, as it always has."""
+        T = self._gap_clock()
+        weather = {T(10, 3, 30): {'rain': 0.10}, T(10, 4, 30): {'rain': 0.02}}
+        with tempfile.TemporaryDirectory() as tmp:
+            station = self.GapStation(tmp, ['day.rain.sum.raw'], weather, record_generation='software')
+            station.run(T(9, 50), T(10, 3))
+            lines = station.run(T(10, 4), T(10, 6))
+            self.assertAlmostEqual(station.files[T(10, 6)]['day.rain.sum.raw'], 0.02)
+            self.assertAlmostEqual(station.database_sum('rain'), 0.02)
+            self.assertEqual([l for l in lines if 'live totals' in l], [])
+            self.assertIsNone(station.processor.restart_gap)
+
+    def test_restart_gap_holds_a_bounded_number_of_packets(self):
+        """Spec (8.0.8): a console whose records never come must not cost
+        memory for the life of weewxd, so only the newest packets are held;
+        and a record older than a packet already let go cannot be rebuilt
+        from, since that packet would be lost.  A record of no stated origin
+        (another extension's event) rebuilds like a hardware one, and must
+        not raise on the engine thread."""
+        L = user.loopdata
+        t = 1593630000
+        gap = L.RestartGap(7, 0)
+        for ts in range(t, t + 61, 10):
+            gap.hold({'dateTime': ts})
+        self.assertFalse(gap.let_go)
+        for ts in range(t + 70, t + 201, 10):
+            gap.hold({'dateTime': ts})
+        self.assertEqual(gap.first_ts, t)
+        self.assertEqual([p['dateTime'] for p in gap.held], list(range(t + 140, t + 201, 10)))
+        self.assertEqual(gap.held_after, t + 130)
+        self.assertTrue(gap.let_go)
+
+        # Packets from a clock that was ahead are held under the time of the
+        # packet that came after them, wherever they are among the held.
+        ahead = L.RestartGap(7, 0)
+        for ts in (t + 10**9, t, t + 200, t + 210, t + 20, t + 30):
+            ahead.hold({'dateTime': ts, 'was': ts})
+        self.assertEqual([p['dateTime'] for p in ahead.held], [t, t, t + 20, t + 20, t + 20, t + 30])
+        self.assertEqual([p['was'] for p in ahead.held], [t + 10**9, t, t + 200, t + 210, t + 20, t + 30])
+        self.assertEqual((ahead.first_ts, ahead.held_after, ahead.let_go), (t, 0, False))
+
+        cfg = self._get_config('us', 10800, 1, 6, ['day.outTemp.max'])
+        asked: List[int] = []
+        processor = L.LoopProcessor(cfg, lambda ts, after: asked.append(ts))     # answers None: not the last record
+        processor.restart_gap = gap
+        def record(ts, origin: Optional[str] = 'hardware'):
+            processor.note_record(L.ArchiveStamp(ts, origin))
+        for ts in (t - 1, t + 129, t + 130):
+            record(ts)
+            processor.fill_restart_gap()
+        record(t + 131, None)
+        processor.fill_restart_gap()
+        processor.fill_restart_gap()                                      # nothing is due now
+        self.assertEqual(asked, [t + 130, t + 131])
+        self.assertIs(processor.restart_gap, gap)                         # still waiting
+
+        # A record from before the first packet cannot cover the time missed,
+        # even when it is the database's last and every packet is held.
+        processor.restart_gap = L.RestartGap(60, 0)
+        processor.restart_gap.hold({'dateTime': t})
+        record(t - 1)
+        processor.fill_restart_gap()
+        self.assertEqual(asked, [t + 130, t + 131])
+        record(t)
+        processor.fill_restart_gap()
+        self.assertEqual(asked, [t + 130, t + 131, t])
+
+        # Records of one batch: the latest counts, in whatever order the
+        # driver yields them, and a software one among them ends nothing.
+        for ts, origin in ((t + 5, 'hardware'), (t + 15, 'hardware'), (t + 10, 'software')):
+            record(ts, origin)
+        processor.fill_restart_gap()
+        self.assertEqual(asked, [t + 130, t + 131, t, t + 15])
+        record(t + 20, 'software')
+        self.assertIsNone(processor.restart_gap)
+
+        # Highs move between accumulators of one span only: yesterday's peak
+        # is not today's.
+        old, new = self._get_accums(cfg, t), self._get_accums(cfg, t + 86400)
+        same = self._get_accums(cfg, t)
+        old.day_accum.addRecord({'dateTime': t, 'usUnits': weewx.US, 'outTemp': 99.0}, weight=2)
+        for accums in (new, same):
+            accums.day_accum.addRecord({'dateTime': accums.day_accum.timespan.stop, 'usUnits': weewx.US,
+                                        'outTemp': 50.0}, weight=2)
+            L.LoopProcessor.carry_over(old, accums)
+        self.assertEqual(new.day_accum['outTemp'].max, 50.0)
+        self.assertEqual(same.day_accum['outTemp'].max, 99.0)
+        self.assertEqual(same.day_accum['outTemp'].count, 1)              # sums are never merged
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_dict = self._init_fixture(tmp)
+            service = L.LoopData(self.FakeEngine(config_dict), config_dict)
+            service.accumulator_payload_sent = True
+
+            class LiveThread:
+                @staticmethod
+                def is_alive():
+                    return True
+            service.loop_thread = LiveThread()
+            for origin in ({}, {'origin': 'hardware'}):
+                service.new_archive_record(weewx.Event(weewx.NEW_ARCHIVE_RECORD,
+                    record={'dateTime': t, 'usUnits': weewx.US, 'interval': 5}, **origin))
+                self.assertEqual(service.cfg.queue.get_nowait(), L.ArchiveStamp(t, origin.get('origin')))
+            # One marker for the two records, at the next PRE_LOOP; none at
+            # the one after, with no record between.
+            service.loop_processor_started = True
+            service.pre_loop(None)
+            service.pre_loop(None)
+            self.assertIsInstance(service.cfg.queue.get_nowait(), L.RecordsSaved)
+            self.assertTrue(service.cfg.queue.empty())
+
     class FakeEngine:
         """Just enough of a weewx engine for LoopData.__init__."""
         def __init__(self, config_dict):

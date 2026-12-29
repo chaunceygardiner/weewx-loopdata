@@ -1,5 +1,13 @@
 # weewx-loopdata change history
 
+## 8.0.8 2026/12/28
+- Rain and anything else the console measured while weewxd was restarting
+  now reaches loop-data.txt, when the next archive record arrives.  In
+  rolling windows (24h, say) only totals, such as rain, are recovered.
+- Rolling windows shorter than the archive interval no longer start out
+  holding a whole archive record.
+- A new station without the StdWXCalculate service starts.
+
 ## 8.0.7 2026/11/07
 - Archive records seeded into hour and the rolling windows at startup
   carry their real weight.

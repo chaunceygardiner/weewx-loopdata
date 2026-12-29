@@ -38,9 +38,10 @@ Those are examples, not the whole set.  `$station` is WeeWX's own
 that is `uptime`, `os_uptime`, `version`, `python_version`, `altitude`,
 `latitude`, `longitude`, `rain_year_str`, and — reached through the station
 info it carries — `hardware`, `location`, `station_url`, `webpath`,
-`week_start`, `rain_year_start`, `altitude_vt`, `latitude_f` and
-`longitude_f`.  If a `$station` tag works in a Cheetah template, it works
-here.
+`week_start`, `rain_year_start`, `altitude_vt`, `latitude_f`,
+`longitude_f` and, from WeeWX 5.6, `season_type` (`meteorological` unless
+`[Station]` says otherwise).  If a `$station` tag works in a Cheetah
+template, it works here.
 
 One of them carries a month name: `rain_year_str`, the abbreviated month
 the rain year starts in.  Which language that is written in comes from the
